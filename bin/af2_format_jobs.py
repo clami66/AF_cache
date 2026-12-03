@@ -1,15 +1,27 @@
 #!/usr/bin/env python
 
 import os
+import gzip
+import pickle
+import hashlib
 import argparse
 from sys import argv, exit
-from math import inf
+from math import inf, ceil
 from glob import glob
 from pathlib import Path
-from bisect import bisect
+from bisect import bisect_left
+from multiprocessing import Pool
 from itertools import combinations_with_replacement, combinations, product
 
 from Bio import SeqIO
+
+# Mirrors alphafold.data.feature_processing.MSA_CROP_SIZE: pair_and_merge() keeps at
+# most MSA_CROP_SIZE // 2 paired rows and at most MSA_CROP_SIZE rows per chain.
+MSA_CROP_SIZE = 2048
+# Mirrors pipeline_multimer.pad_msa(np_example, 512): merged MSAs are never shallower.
+MIN_MSA_DEPTH = 512
+# Rough per-target GPU time in seconds: RUNTIME_LAMBDA * length**2 (A100, 3 recycles)
+RUNTIME_LAMBDA = 1e-4
 
 
 def get_fasta_record(fasta_file):
@@ -84,18 +96,128 @@ def define_pairs(
                         SeqIO.write(pr, pf, "fasta")
 
             pair_size = sum([len(pr.seq) for pr in pair_records])
+            pair_seqs = tuple(str(pr.seq) for pr in pair_records)
 
-            pair_bin = splits[bisect(splits, pair_size)]
-            pair_bins[pair_bin].append((str(pair_fasta), pair_size))
+            # bisect_left: a pair exactly at a boundary goes into that boundary's bin
+            pair_bin = splits[bisect_left(splits, pair_size)]
+            pair_bins[pair_bin].append((str(pair_fasta), pair_size, pair_seqs))
     return pair_bins
 
 
-def main(args, af_args):
-    splits = [int(split) for split in args.splits]
+def _read_msa_sizes(task):
+    """Return (sequence, (n_unpaired, n_all_seq)) from a monomer feature pickle.
+
+    Either value is None if it cannot be determined (missing pickle or feature).
+    Pickles are named by the md5 of the sequence, as in pipeline_multimer.
+    """
+    sequence, pickle_dir = task
+    seq_hash = hashlib.md5(sequence.encode()).hexdigest()
+    for path, opener in ((Path(pickle_dir, f"{seq_hash}.pkl"), open),
+                         (Path(pickle_dir, f"{seq_hash}.pkl.gz"), gzip.open)):
+        if path.exists():
+            try:
+                with opener(path, "rb") as f:
+                    feats = pickle.load(f)
+            except Exception as e:
+                print(f"Could not read {path}: {e}")
+                return sequence, (None, None)
+            n_unpaired = feats["msa"].shape[0] if "msa" in feats else None
+            n_all_seq = feats["msa_all_seq"].shape[0] if "msa_all_seq" in feats else None
+            return sequence, (n_unpaired, n_all_seq)
+    return sequence, (None, None)
+
+
+def get_msa_sizes(sequences, pickle_dir, n_workers):
+    """Read the MSA sizes of all unique monomer sequences from the pickle cache."""
+    sequences = sorted(set(sequences))
+    if not pickle_dir or not sequences:
+        return {seq: (None, None) for seq in sequences}
+    with Pool(max(1, min(n_workers, len(sequences)))) as pool:
+        return dict(pool.map(_read_msa_sizes, [(s, pickle_dir) for s in sequences]))
+
+
+def max_merged_msa_depth(pair_seqs, msa_sizes):
+    """Upper bound on the merged multimer MSA depth produced by pair_and_merge().
+
+    Merged MSA = P paired rows (P <= MSA_CROP_SIZE // 2, and <= the deepest
+    uniprot MSA of the chains) + block-diagonal unpaired rows, where chain i
+    keeps at most min(n_i, MSA_CROP_SIZE - g_i) unpaired rows and g_i is the
+    number of paired rows that are not all-gap for chain i (see
+    feature_processing._crop_single_chain).
+
+    For two distinct chains a species is only paired if it occurs in both, so
+    every paired row is non-gapped in both chains (g_i = P). P itself is only
+    known after species pairing, so we take the maximum over all possible P.
+    Otherwise we use the looser g_i >= 0. Homomers are not paired and their
+    chains share the same MSA rows, so their depth is min(n, MSA_CROP_SIZE).
+    Unknown sizes fall back to the crop limits.
+    """
+    half_crop = MSA_CROP_SIZE // 2
+    sizes = [msa_sizes.get(s, (None, None)) for s in pair_seqs]
+    all_seq_sizes = [m for _, m in sizes]
+    if any(m is None for m in all_seq_sizes):
+        max_paired = half_crop
+    else:
+        max_paired = min(half_crop, max(all_seq_sizes))
+    unpaired = [MSA_CROP_SIZE if n is None else min(n, MSA_CROP_SIZE) for n, _ in sizes]
+
+    if len(set(pair_seqs)) == 1:
+        # homomer: no pairing, chains are merged side by side (same rows)
+        depth = unpaired[0]
+    elif len(set(pair_seqs)) == 2 and len(pair_seqs) == 2:
+        # depth(P) = P + sum_i min(n_i, CROP - P) is concave and piecewise
+        # linear in P, so its maximum lies on an end point or a kink.
+        lo, hi = 1, max(1, max_paired)
+        candidates = {lo, hi} | {min(max(MSA_CROP_SIZE - n, lo), hi) for n in unpaired}
+        depth = max(p + sum(min(n, MSA_CROP_SIZE - p) for n in unpaired)
+                    for p in candidates)
+    else:
+        depth = max_paired + sum(unpaired)
+
+    return max(MIN_MSA_DEPTH, depth)
+
+
+def estimate_runtime_s(length):
+    return RUNTIME_LAMBDA * length**2
+
+
+def auto_max_job_size(bin_length, max_job_hours, cap=1000):
+    """Number of targets per job so that one job takes roughly `max_job_hours`."""
+    return int(max(1, min(cap, max_job_hours * 3600 // estimate_runtime_s(bin_length))))
+
+
+def get_splits_and_job_sizes(args):
+    """Bin boundaries (sum of sequence lengths) and max targets per job for each bin.
+
+    With explicit --splits the bins are taken as given; otherwise they are
+    --bin_width wide up to --max_binned_length. Pairs longer than the last
+    boundary run one per job. Without --max_job_size, the number of targets per
+    job is chosen from a runtime estimate so that a job takes ~--max_job_hours.
+    """
+    if args.splits:
+        splits = sorted(int(split) for split in args.splits)
+    else:
+        splits = list(range(args.bin_width, args.max_binned_length + 1, args.bin_width))
+        if not splits or splits[-1] < args.max_binned_length:
+            splits.append(args.max_binned_length)
+
+    if args.max_job_size:
+        max_job_size = [int(jobs) for jobs in args.max_job_size]
+        if len(max_job_size) == 1:
+            max_job_size = max_job_size * len(splits)
+        elif len(max_job_size) != len(splits):
+            exit(f"--max_job_size needs 1 or {len(splits)} values (one per split), "
+                 f"got {len(max_job_size)}")
+    else:
+        max_job_size = [auto_max_job_size(split, args.max_job_hours) for split in splits]
+
     splits.append(inf)
-    max_job_size = [int(jobs) for jobs in args.max_job_size]
     max_job_size.append(1)
-    max_depth = 20000
+    return splits, max_job_size
+
+
+def main(args, af_args):
+    splits, max_job_size = get_splits_and_job_sizes(args)
 
     out_dir = str(Path(args.out_dir).resolve())
 
@@ -119,22 +241,42 @@ def main(args, af_args):
         both_directions=args.both_directions,
     )
 
+    if args.fixed_msa_depth:
+        msa_sizes = {}
+    else:
+        all_seqs = [s for this_bin in binned_pairs.values() for t in this_bin for s in t[2]]
+        msa_sizes = get_msa_sizes(all_seqs, args.pickle_dir, args.n_workers)
+        n_missing = sum(1 for v in msa_sizes.values() if v[0] is None)
+        if n_missing:
+            print(f"WARNING: no MSA size found for {n_missing}/{len(msa_sizes)} sequences "
+                  f"in '{args.pickle_dir}'; using the crop limit ({MSA_CROP_SIZE}) for them")
+
     Path(out_dir, "logs").mkdir(parents=True, exist_ok=True)
+    print("chunk\tn_targets\tpad_length\tpad_msa_depth")
     for (max_len, this_bin), max_size in zip(binned_pairs.items(), max_job_size):
         num_targets = len(this_bin)
-        for chunk_n, index in enumerate(range(0, num_targets, max_size)):
-            target_chunk = this_bin[index : index + max_size]
+        if not num_targets:
+            continue
+        # spread the targets of a bin evenly over the jobs it needs
+        n_chunks = ceil(num_targets / max_size)
+        chunk_size = ceil(num_targets / n_chunks)
+        for chunk_n, index in enumerate(range(0, num_targets, chunk_size)):
+            target_chunk = this_bin[index : index + chunk_size]
             target_fastas = [target[0] for target in target_chunk]
-            target_sizes = [target[1] for target in target_chunk]
 
-            pad_to_size = (
-                f"{max_len},{max_depth}"
-                if max_size > 1
-                else f"{target_sizes[0]},{max_depth}"
-            )
+            # pad to the longest/deepest target actually in this chunk: one
+            # compilation per chunk, without padding up to the bin boundary
+            pad_length = max(target[1] for target in target_chunk)
+            if args.fixed_msa_depth:
+                pad_depth = args.fixed_msa_depth
+            else:
+                pad_depth = max(max_merged_msa_depth(target[2], msa_sizes)
+                                for target in target_chunk)
+            pad_to_size = f"{pad_length},{pad_depth}"
 
             input_fasta_dir = Path(f"chunk_{max_len}_{chunk_n}")
             input_fasta_dir.mkdir(parents=True, exist_ok=True)
+            print(f"{input_fasta_dir}\t{len(target_chunk)}\t{pad_length}\t{pad_depth}")
 
             flag_file = Path(input_fasta_dir, "chunk.flags")
             other_flags = Path(input_fasta_dir, "other.flags")
@@ -207,16 +349,53 @@ if __name__ == "__main__":
         help="If previously generated dimer predictions should be overwritten",
     )
     parser.add_argument(
+        "--bin_width",
+        type=int,
+        default=50,
+        help="Width (sum of sequence lengths) of the length bins used to group targets "
+             "into one AF job. Each job is padded to its longest target, so narrower bins "
+             "waste less compute on padding but need more compilations. Ignored if --splits is given",
+    )
+    parser.add_argument(
+        "--max_binned_length",
+        type=int,
+        default=3000,
+        help="Targets longer than this (sum of sequence lengths) run one per job. "
+             "Ignored if --splits is given",
+    )
+    parser.add_argument(
         "--splits",
         nargs="+",
-        default=[400, 800, 1000, 1200, 1400, 1600, 4500],
-        help="Boundaries (sum of sequences length) to group multiple inference jobs",
+        default=None,
+        help="Explicit bin boundaries (sum of sequence lengths) to group multiple inference "
+             "jobs, e.g. 400 800 1000 1200 1400 1600 4500 (overrides --bin_width/--max_binned_length)",
     )
     parser.add_argument(
         "--max_job_size",
         nargs="+",
-        default=[1000, 500, 100, 100, 100, 50, 1],
-        help="When grouping jobs by length (with --splits), max number of targets that should run on the same AF python command for each split",
+        default=None,
+        help="Max number of targets in one AF job: a single value, or one value per bin "
+             "boundary. Default: estimated per bin from --max_job_hours",
+    )
+    parser.add_argument(
+        "--max_job_hours",
+        type=float,
+        default=10.0,
+        help="Approximate GPU hours per AF job, used to pick the number of targets per "
+             "job when --max_job_size is not given",
+    )
+    parser.add_argument(
+        "--fixed_msa_depth",
+        type=int,
+        default=None,
+        help="Pad every job's MSA to this depth instead of the per-chunk depth estimated "
+             "from the pickle cache (the old behaviour was 20000)",
+    )
+    parser.add_argument(
+        "--n_workers",
+        type=int,
+        default=min(16, os.cpu_count() or 1),
+        help="Processes used to read MSA sizes from the pickle cache",
     )
 
     args, unknownargs = parser.parse_known_args()
