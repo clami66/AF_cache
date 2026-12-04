@@ -57,6 +57,7 @@ process format_jobs {
                         --flagfile ${params.af3_flagfile} \\
                         --model_dir ${params.af3_model_dir} \\
                         --n_seeds ${params.af3_n_prediction_seeds} \\
+                        --first_seed ${params.af3_first_seed} \\
                         --norun_data_pipeline \\
                         ${include_homomers} \\
                         ${plist}
@@ -88,6 +89,23 @@ process run_af3_jobs {
     path "logs_AF3/${chunk}.log"
 
     script:
+    if (params.af3_use_module)
+    // AF3 from an environment module (params.af3_module, e.g. Berzelius AlphaFold/3.0.1-hpc1)
+    // with the module's own run_alphafold.py; nextflow.config then runs this process
+    // without the container. bin/run_alphafold3.py is not used here: it needs a newer AF3.
+    """
+    mkdir AF3_data_multimer
+    mkdir logs_AF3
+    set +u
+    source /etc/profile.d/nsc-lmod.sh 2>/dev/null || true
+    module purge
+    module load ${params.af3_module}
+    set -u
+    echo "AF3 from module ${params.af3_module}: \${ALPHAFOLD_PREFIX}"
+    python3 \${ALPHAFOLD_PREFIX}/run_alphafold.py --flagfile ${chunk}/chunk.flags --output_dir AF3_data_multimer/ \$(cat ${chunk}/other.flags)
+    cp .command.log logs_AF3/${chunk}.log
+    """
+    else
     """
     mkdir AF3_data_multimer
     mkdir logs_AF3

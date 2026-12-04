@@ -136,6 +136,36 @@ This will automatically install the necessary environment, according to the dock
 
 **Notice: the AF3 parameters must be downloaded by the user according to the [official docs](https://github.com/google-deepmind/alphafold3?tab=readme-ov-file#obtaining-model-parameters)**
 
+The number of model seeds and the first seed can be set in `nextflow.config`:
+
+```
+af3_n_prediction_seeds = 1
+af3_first_seed = 0     // seeds are af3_first_seed ... af3_first_seed + af3_n_prediction_seeds - 1
+```
+
+If AlphaFold3 is installed as an environment module on your cluster, the predictions can run from the module instead of the container:
+
+```
+af3_use_module = true
+af3_module = "AlphaFold/3.0.1-hpc1"   // module name on your cluster
+```
+
+</details>
+
+<details>
+<summary>Grouping AlphaFold2 predictions into jobs (length bins and MSA padding)</summary>
+
+AlphaFold2 compiles the model again for every new input size. To avoid this, AF_cache groups targets of similar length into one job and pads every target of a job to the same number of residues and the same MSA depth, so the model is compiled once per job. This is controlled by the following parameters in `nextflow.config`:
+
+```
+af2_bin_width = 100            // width of the length bins (sum of chain lengths)
+af2_max_binned_length = 3000   // longer targets run one per job
+af2_max_job_hours = 10         // approximate GPU hours per job; sets the number of targets per job
+af2_fixed_msa_depth = null     // null: MSA depth is estimated per job from the cached features
+```
+
+Each job is padded to its longest target, so narrower bins waste less compute on padding but need more jobs and compilations. The MSA depth of a job is an upper bound computed from the cached monomer features. Setting `af2_fixed_msa_depth` (e.g. `20000`) pads every job to that fixed depth instead.
+
 </details>
 
 <details>
@@ -238,6 +268,12 @@ withName:'convert_alignments_af2|convert_alignments_af2|parse_features_af2|parse
     executor = 'slurm'
     clusterOptions = '--account xxx-yyy-zzz -N 1 -n 32 --time 2:00:00'
 }
+```
+
+To send the AlphaFold jobs to a specific node type on SLURM, set `af_node_type` in `nextflow.config` to a node feature; it is passed to `sbatch -C`:
+
+```
+af_node_type = "thin"   // null (default): no constraint
 ```
 
 Consult the Nextlow docs for more information about setting up different executors/schedulers [here](https://www.nextflow.io/docs/latest/reference/config.html#executor).

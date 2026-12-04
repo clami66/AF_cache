@@ -83,6 +83,7 @@ def group_multimers(
     include_homomers=True,
     both_directions=False,
     n_seeds=1,
+    first_seed=0,
 ):
 
     if multimer_list:
@@ -105,7 +106,7 @@ def group_multimers(
         multimer_hashes = [p[0][1] for p in multimer]
         merged_json = merge_jsons([f"{json_dir}/{h}.json" for h in multimer_hashes])
         merged_json["name"] = multimer_id
-        merged_json["modelSeeds"] = [n for n in range(n_seeds)]
+        merged_json["modelSeeds"] = [n for n in range(first_seed, first_seed + n_seeds)]
 
         multimer_json = Path(multimer_json_dir, f"{multimer_id}.json")
         with open(multimer_json, "w") as out:
@@ -154,6 +155,7 @@ def main(args, af_args):
         include_homomers=args.include_homomers,
         both_directions=args.both_directions,
         n_seeds=args.n_seeds,
+        first_seed=args.first_seed,
     )
     Path("sbatch_scripts").mkdir(parents=True, exist_ok=True)
     Path(out_dir, "logs").mkdir(parents=True, exist_ok=True)
@@ -262,6 +264,12 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--n_seeds", type=int, default=1, help="Number of seeds in AF3 inference job"
+    )
+    parser.add_argument(
+        "--first_seed",
+        type=int,
+        default=0,
+        help="First model seed; modelSeeds = first_seed .. first_seed + n_seeds - 1",
     )
     parser.add_argument(
         "--max_job_size",

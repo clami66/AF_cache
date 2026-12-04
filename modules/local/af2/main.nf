@@ -64,8 +64,13 @@ process format_jobs {
     def plist = pair_list ? "--file_list ${pair_list}" : ''
     def skip_templates = params.skip_templates ? "--notemplates" : ''
     def include_homomers = params.include_homomers ? '--include_homomers' : ''
+    def fixed_msa_depth = params.af2_fixed_msa_depth ? "--fixed_msa_depth ${params.af2_fixed_msa_depth}" : ''
     """
     af2_format_jobs.py ${fasta} AF_data_multimer/ \\
+                        --bin_width ${params.af2_bin_width} \\
+                        --max_binned_length ${params.af2_max_binned_length} \\
+                        --max_job_hours ${params.af2_max_job_hours} \\
+                        ${fixed_msa_depth} \\
                         --pickle_dir ${pickle_cache} \\
                         --write_fastas \\
                         --flagfile ${params.af2_flagfile} \\

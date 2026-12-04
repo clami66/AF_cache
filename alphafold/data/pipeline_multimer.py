@@ -188,7 +188,13 @@ def make_fixed_size(protein, shape_schema, num_res, max_msa):
     pad_size = [
         pad_size_map.get(s2, None) or s1 for (s1, s2) in zip(shape, schema)
     ]
-    padding = [(0, p - np.shape(v)[i]) for i, p in enumerate(pad_size)]
+    # Never crop: if a feature is already larger than the requested size (e.g. a
+    # deeper MSA than estimated for this chunk), leave it as is. This only costs
+    # an extra JAX compilation for that target, the prediction is unaffected.
+    if any(p < s for p, s in zip(pad_size, shape)):
+      logging.warning('Feature %s has shape %s, larger than the padding size %s; '
+                      'not padding the larger dimension(s)', k, shape, pad_size)
+    padding = [(0, max(p - np.shape(v)[i], 0)) for i, p in enumerate(pad_size)]
     if padding:
       protein[k] = np.pad(
           v, padding)
