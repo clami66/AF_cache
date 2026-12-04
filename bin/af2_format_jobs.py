@@ -60,13 +60,18 @@ def get_records_from_dir(fasta_files: list):
 def define_pairs(
     fasta_records,
     out_dir,
-    splits,
     pair_list,
     write_fastas=False,
     overwrite_output=True,
     include_homomers=True,
     both_directions=False,
 ):
+    """Enumerate the pairs to run and return them as a flat list.
+
+    Each entry is ``(fasta_path, pair_size, pair_seqs)``. Binning/chunking is
+    done separately so the same output format works for the old fixed-width
+    bins and the new sort-and-pack strategy.
+    """
     if pair_list:
         all_pairs = pair_list
     elif both_directions:
@@ -76,7 +81,7 @@ def define_pairs(
     else:
         all_pairs = combinations(fasta_records, 2)
 
-    pair_bins = {split: [] for split in splits}
+    pairs = []
     for count, pair in enumerate(all_pairs):
         if not count % 1000:
             print(count)
@@ -97,11 +102,86 @@ def define_pairs(
 
             pair_size = sum([len(pr.seq) for pr in pair_records])
             pair_seqs = tuple(str(pr.seq) for pr in pair_records)
+            pairs.append((str(pair_fasta), pair_size, pair_seqs))
+    return pairs
 
-            # bisect_left: a pair exactly at a boundary goes into that boundary's bin
-            pair_bin = splits[bisect_left(splits, pair_size)]
-            pair_bins[pair_bin].append((str(pair_fasta), pair_size, pair_seqs))
-    return pair_bins
+
+def chunks_from_fixed_bins(pairs, splits, max_job_size):
+    """Original strategy: assign each pair to a fixed-width length bin, then
+    split the bin into chunks of at most ``max_job_size[bin]``.
+
+    Returns a list of ``(pad_label, chunk)`` tuples. ``pad_label`` is the bin's
+    upper boundary; the chunk still pads to its own actual longest target.
+    """
+    pair_bins = {split: [] for split in splits}
+    for pair in pairs:
+        # bisect_left: a pair exactly at a boundary goes into that boundary's bin
+        pair_bin = splits[bisect_left(splits, pair[1])]
+        pair_bins[pair_bin].append(pair)
+
+    chunks = []
+    for (max_len, this_bin), max_size in zip(pair_bins.items(), max_job_size):
+        num_targets = len(this_bin)
+        if not num_targets:
+            continue
+        # spread the targets of a bin evenly over the jobs it needs
+        n_chunks = ceil(num_targets / max_size)
+        chunk_size = ceil(num_targets / n_chunks)
+        for chunk_n, index in enumerate(range(0, num_targets, chunk_size)):
+            chunks.append((max_len, this_bin[index : index + chunk_size]))
+    return chunks
+
+
+def chunks_from_sort(pairs, max_binned_length, max_job_hours,
+                     compile_seconds=600, cap=1000):
+    """Length-sorted packing: sort pairs ascending by size and greedily group
+    neighbours into chunks. Because a chunk's pad length is set by its longest
+    target, grouping neighbours in a sorted list is the padding-optimal shape
+    for any given chunking.
+
+    The chunk-close rule is marginal-cost. For a chunk of n pairs at pad P,
+    adding a longer pair p costs n*(p^2 - P^2)*RUNTIME_LAMBDA extra padded
+    compute on the pairs already in the chunk. If that extra is more than one
+    compile (~`compile_seconds`), it is cheaper to pay for a new compile than
+    to grow the chunk. Also closes when the chunk runtime would exceed
+    `max_job_hours`. Pairs longer than `max_binned_length` run one per chunk.
+
+    The payoff vs fixed-width bins grows with the length spread of the input:
+    on a tight distribution both strategies pick near-identical chunks; on a
+    wide distribution with sparse bins, sort-and-pack merges short pairs with
+    short pairs so you pay fewer compiles without losing padding efficiency.
+    """
+    sorted_pairs = sorted(pairs, key=lambda t: t[1])
+
+    chunks = []
+    current = []
+    current_pad = 0
+    max_job_seconds = max_job_hours * 3600
+    for pair in sorted_pairs:
+        size = pair[1]
+        if size > max_binned_length:
+            if current:
+                chunks.append((current_pad, current))
+                current, current_pad = [], 0
+            chunks.append((size, [pair]))
+            continue
+        if not current:
+            current, current_pad = [pair], size
+            continue
+        n = len(current)
+        marginal_pad_cost = n * (estimate_runtime_s(size) - estimate_runtime_s(current_pad))
+        new_chunk_runtime = (n + 1) * estimate_runtime_s(size)
+        if (marginal_pad_cost < compile_seconds
+                and new_chunk_runtime < max_job_seconds
+                and n + 1 <= cap):
+            current.append(pair)
+            current_pad = size
+        else:
+            chunks.append((current_pad, current))
+            current, current_pad = [pair], size
+    if current:
+        chunks.append((current_pad, current))
+    return chunks
 
 
 def _read_msa_sizes(task):
@@ -217,8 +297,6 @@ def get_splits_and_job_sizes(args):
 
 
 def main(args, af_args):
-    splits, max_job_size = get_splits_and_job_sizes(args)
-
     out_dir = str(Path(args.out_dir).resolve())
 
     if args.file_list:
@@ -230,10 +308,9 @@ def main(args, af_args):
         fasta_records = get_records_from_dir(glob(f"{args.in_path}/*.fasta"))
         pairlist = []
 
-    binned_pairs = define_pairs(
+    pairs = define_pairs(
         fasta_records,
         out_dir,
-        splits,
         pairlist,
         write_fastas=args.write_fastas,
         overwrite_output=args.overwrite_output,
@@ -241,10 +318,20 @@ def main(args, af_args):
         both_directions=args.both_directions,
     )
 
+    use_fixed_bins = args.fixed_bins or args.splits
+    if use_fixed_bins:
+        splits, max_job_size = get_splits_and_job_sizes(args)
+        chunks = chunks_from_fixed_bins(pairs, splits, max_job_size)
+    else:
+        chunks = chunks_from_sort(
+            pairs, args.max_binned_length, args.max_job_hours,
+            compile_seconds=args.compile_seconds,
+        )
+
     if args.fixed_msa_depth:
         msa_sizes = {}
     else:
-        all_seqs = [s for this_bin in binned_pairs.values() for t in this_bin for s in t[2]]
+        all_seqs = [s for _, chunk in chunks for t in chunk for s in t[2]]
         msa_sizes = get_msa_sizes(all_seqs, args.pickle_dir, args.n_workers)
         n_missing = sum(1 for v in msa_sizes.values() if v[0] is None)
         if n_missing:
@@ -253,47 +340,42 @@ def main(args, af_args):
 
     Path(out_dir, "logs").mkdir(parents=True, exist_ok=True)
     print("chunk\tn_targets\tpad_length\tpad_msa_depth")
-    for (max_len, this_bin), max_size in zip(binned_pairs.items(), max_job_size):
-        num_targets = len(this_bin)
-        if not num_targets:
-            continue
-        # spread the targets of a bin evenly over the jobs it needs
-        n_chunks = ceil(num_targets / max_size)
-        chunk_size = ceil(num_targets / n_chunks)
-        for chunk_n, index in enumerate(range(0, num_targets, chunk_size)):
-            target_chunk = this_bin[index : index + chunk_size]
-            target_fastas = [target[0] for target in target_chunk]
+    label_counts = {}
+    for pad_label, target_chunk in chunks:
+        target_fastas = [target[0] for target in target_chunk]
 
-            # pad to the longest/deepest target actually in this chunk: one
-            # compilation per chunk, without padding up to the bin boundary
-            pad_length = max(target[1] for target in target_chunk)
-            if args.fixed_msa_depth:
-                pad_depth = args.fixed_msa_depth
-            else:
-                pad_depth = max(max_merged_msa_depth(target[2], msa_sizes)
-                                for target in target_chunk)
-            pad_to_size = f"{pad_length},{pad_depth}"
+        # pad to the longest/deepest target actually in this chunk: one
+        # compilation per chunk
+        pad_length = max(target[1] for target in target_chunk)
+        if args.fixed_msa_depth:
+            pad_depth = args.fixed_msa_depth
+        else:
+            pad_depth = max(max_merged_msa_depth(target[2], msa_sizes)
+                            for target in target_chunk)
+        pad_to_size = f"{pad_length},{pad_depth}"
 
-            input_fasta_dir = Path(f"chunk_{max_len}_{chunk_n}")
-            input_fasta_dir.mkdir(parents=True, exist_ok=True)
-            print(f"{input_fasta_dir}\t{len(target_chunk)}\t{pad_length}\t{pad_depth}")
+        chunk_n = label_counts.get(pad_label, 0)
+        label_counts[pad_label] = chunk_n + 1
+        input_fasta_dir = Path(f"chunk_{pad_label}_{chunk_n}")
+        input_fasta_dir.mkdir(parents=True, exist_ok=True)
+        print(f"{input_fasta_dir}\t{len(target_chunk)}\t{pad_length}\t{pad_depth}")
 
-            flag_file = Path(input_fasta_dir, "chunk.flags")
-            other_flags = Path(input_fasta_dir, "other.flags")
+        flag_file = Path(input_fasta_dir, "chunk.flags")
+        other_flags = Path(input_fasta_dir, "other.flags")
 
-            with open(flag_file, "w") as flags:
-                fasta_inputs = [
-                    f"{input_fasta_dir}/{os.path.basename(tf)}" for tf in target_fastas
-                ]
-                flags.write(f"--fasta_paths={','.join(fasta_inputs)}\n")
-                for target_fasta, fasta_input in zip(target_fastas, fasta_inputs):
-                    os.symlink(target_fasta, fasta_input)
-                flags.write(f"--pad_to_size={pad_to_size}\n")
-                flags.write(f"--pickle_cache={args.pickle_dir}\n")
-                flags.write(f"--flagfile={args.flagfile}\n")
+        with open(flag_file, "w") as flags:
+            fasta_inputs = [
+                f"{input_fasta_dir}/{os.path.basename(tf)}" for tf in target_fastas
+            ]
+            flags.write(f"--fasta_paths={','.join(fasta_inputs)}\n")
+            for target_fasta, fasta_input in zip(target_fastas, fasta_inputs):
+                os.symlink(target_fasta, fasta_input)
+            flags.write(f"--pad_to_size={pad_to_size}\n")
+            flags.write(f"--pickle_cache={args.pickle_dir}\n")
+            flags.write(f"--flagfile={args.flagfile}\n")
 
-            with open(other_flags, "w") as flags:
-                flags.write(f"{' '.join(af_args)}")
+        with open(other_flags, "w") as flags:
+            flags.write(f"{' '.join(af_args)}")
 
 
 if __name__ == "__main__":
@@ -368,7 +450,24 @@ if __name__ == "__main__":
         nargs="+",
         default=None,
         help="Explicit bin boundaries (sum of sequence lengths) to group multiple inference "
-             "jobs, e.g. 400 800 1000 1200 1400 1600 4500 (overrides --bin_width/--max_binned_length)",
+             "jobs, e.g. 400 800 1000 1200 1400 1600 4500 (overrides --bin_width/--max_binned_length). "
+             "Implies --fixed_bins",
+    )
+    parser.add_argument(
+        "--fixed_bins",
+        action="store_true",
+        default=False,
+        help="Use the old fixed-width length bins (via --bin_width or --splits) instead of "
+             "the default sort-and-pack strategy that sorts pairs by length and packs "
+             "neighbours into chunks of size bounded by --max_job_hours",
+    )
+    parser.add_argument(
+        "--compile_seconds",
+        type=float,
+        default=600.0,
+        help="Approx. AF2 JAX compile time per chunk (new pad shape). Used by sort-and-pack "
+             "to decide when the padding cost of growing a chunk exceeds the cost of "
+             "compiling a new one. Ignored with --fixed_bins",
     )
     parser.add_argument(
         "--max_job_size",
