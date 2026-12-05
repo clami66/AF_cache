@@ -160,6 +160,22 @@ flags.DEFINE_string(
 flags.DEFINE_string(
     "pickle_cache", None, "Path to a cache directory for monomer .pkl features"
 )
+flags.DEFINE_string(
+    "jax_compile_cache_dir",
+    None,
+    "Path to a directory for the JAX persistent compilation cache. When set, "
+    "compiled XLA executables are reused across chunks/processes with the same "
+    "pad shape, which avoids the ~5-10 min compile tax paid by each new "
+    "AF2 chunk. A shared filesystem path lets multiple nodes share the cache.",
+)
+flags.DEFINE_enum(
+    "matmul_precision",
+    "highest",
+    ["highest", "float32", "tensorfloat32", "bfloat16"],
+    "JAX default matmul precision. 'tensorfloat32' enables TF32 on A100/H100 "
+    "(~1.5-2x matmul speedup, 10-bit mantissa; negligible impact on AF2). "
+    "'bfloat16' is faster but not validated for AF2 weights.",
+)
 
 flags.DEFINE_enum(
     "db_preset",
@@ -700,6 +716,20 @@ def get_models(run_multimer_system, num_ensemble, num_predictions_per_model):
 def main(argv):
     if len(argv) > 1:
         raise app.UsageError("Too many command-line arguments.")
+
+    # Enable JAX persistent compile cache and matmul precision before any
+    # model code builds a jit cache key. Done in main() (not at import time)
+    # so the flags have already been parsed.
+    import jax
+    if FLAGS.jax_compile_cache_dir:
+        os.makedirs(FLAGS.jax_compile_cache_dir, exist_ok=True)
+        jax.config.update("jax_compilation_cache_dir", FLAGS.jax_compile_cache_dir)
+        jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 1)
+        logging.info(f"JAX compile cache: {FLAGS.jax_compile_cache_dir}")
+    if FLAGS.matmul_precision != "highest":
+        jax.config.update("jax_default_matmul_precision", FLAGS.matmul_precision)
+        logging.info(f"JAX matmul precision: {FLAGS.matmul_precision}")
 
     for tool_name in (
         "jackhmmer",
