@@ -169,6 +169,27 @@ Each job is padded to its longest target, so narrower bins waste less compute on
 </details>
 
 <details>
+<summary>Experimental: fused GPU kernels for AlphaFold2-Multimer</summary>
+
+The AlphaFold2-Multimer predictions can use the fused GPU kernels of the [colabfold-kernels](https://github.com/mirditalab/colabfold-kernels) package (ColabFold, MIT license) for attention, LayerNorm and triangle multiplication. The hooks in `alphafold/model/fused_kernels.py` come from KosinskiLab's AlphaFold fork (Apache 2.0). They are off by default, and with the kernels off the model code is the same as before.
+
+```
+af2_fast_kernels = 'off'           // 'off', 'auto' (use them if they can run) or 'on' (stop if they cannot run)
+af2_inference_container = null     // image for the AF2 prediction jobs only; null: the default AF2 image
+```
+
+Requirements:
+* jax >= 0.5.3 and the `colabfold-kernels` package. **The default AF_cache image has jax 0.4.26 and cannot run the kernels**: point `af2_inference_container` to an image that has both (and the usual AlphaFold2 dependencies).
+* an NVIDIA GPU with compute capability 8.0 or newer (e.g. A100).
+* multimer models only (the kernels run in bfloat16; monomer models run in float32 and keep the standard code).
+
+Each job logs one line that starts with `Fused kernels:` and says whether they are used and, if not, why. Predictions with the kernels are not bit-identical to the standard code.
+
+The hooks can be checked without a GPU with `python -m alphafold.model.fused_kernels_test`.
+
+</details>
+
+<details>
 <summary>Using structural templates</summary>
 
 The template step in the pipeline can be enabled/skipped, either by permanently setting `skip_template` inside `nextflow.config`:

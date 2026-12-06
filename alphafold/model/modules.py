@@ -21,6 +21,7 @@ from alphafold.common import residue_constants
 from alphafold.model import all_atom
 from alphafold.model import common_modules
 from alphafold.model import folding
+from alphafold.model import fused_kernels
 from alphafold.model import layer_stack
 from alphafold.model import lddt
 from alphafold.model import mapping
@@ -319,7 +320,7 @@ class AlphaFold(hk.Module):
           'prev_msa_first_row': ret['representations']['msa_first_row'],
           'prev_pair': ret['representations']['pair'],
       }
-      return jax.tree_map(jax.lax.stop_gradient, new_prev)
+      return jax.tree_util.tree_map(jax.lax.stop_gradient, new_prev)
 
     def do_call(prev,
                 recycle_idx,
@@ -330,12 +331,12 @@ class AlphaFold(hk.Module):
           start = recycle_idx * num_ensemble
           size = num_ensemble
           return jax.lax.dynamic_slice_in_dim(x, start, size, axis=0)
-        ensembled_batch = jax.tree_map(slice_recycle_idx, batch)
+        ensembled_batch = jax.tree_util.tree_map(slice_recycle_idx, batch)
       else:
         num_ensemble = batch_size
         ensembled_batch = batch
 
-      non_ensembled_batch = jax.tree_map(lambda x: x, prev)
+      non_ensembled_batch = jax.tree_util.tree_map(lambda x: x, prev)
 
       return impl(
           ensembled_batch=ensembled_batch,
@@ -524,7 +525,9 @@ class Transition(hk.Module):
 
     act = mapping.inference_subbatch(
         transition_module,
-        self.global_config.subbatch_size,
+        # the configured subbatch size, unless the fused kernels are on
+        fused_kernels.transition_subbatch(
+            self.global_config, act.shape, num_intermediate, act.dtype),
         batched_args=[act],
         nonbatched_args=[],
         low_memory=not is_training)
@@ -583,14 +586,29 @@ class Attention(hk.Module):
         dtype=q_data.dtype,
         init=glorot_uniform())
 
-    q = jnp.einsum('bqa,ahc->bqhc', q_data, q_weights) * key_dim**(-0.5)
-    k = jnp.einsum('bka,ahc->bkhc', m_data, k_weights)
-    v = jnp.einsum('bka,ahc->bkhc', m_data, v_weights)
-    logits = jnp.einsum('bqhc,bkhc->bhqk', q, k) + bias
-    if nonbatched_bias is not None:
-      logits += jnp.expand_dims(nonbatched_bias, axis=0)
-    weights = jax.nn.softmax(logits)
-    weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
+    # Optional fused flash-attention kernel (alphafold/model/fused_kernels.py): it
+    # computes scores, softmax and the weighted average without materialising the
+    # [N_queries, N_keys] matrix. None when the kernels are off or not applicable.
+    attention_kernel = fused_kernels.attention(
+        self.global_config, q_data.dtype, key_dim, value_dim)
+    key_bias = (fused_kernels.key_bias(bias, q_data.dtype)
+                if attention_kernel is not None else None)
+    if key_bias is not None:
+      q = jnp.einsum('bqa,ahc->bhqc', q_data, q_weights)
+      k = jnp.einsum('bka,ahc->bhkc', m_data, k_weights)
+      v = jnp.einsum('bka,ahc->bhkc', m_data, v_weights)
+      weighted_avg = attention_kernel(
+          q, k, v, key_bias, nonbatched_bias, scale=key_dim**(-0.5))
+      weighted_avg = jnp.swapaxes(weighted_avg, 1, 2)  # [b, q, h, c]
+    else:
+      q = jnp.einsum('bqa,ahc->bqhc', q_data, q_weights) * key_dim**(-0.5)
+      k = jnp.einsum('bka,ahc->bkhc', m_data, k_weights)
+      v = jnp.einsum('bka,ahc->bkhc', m_data, v_weights)
+      logits = jnp.einsum('bqhc,bkhc->bhqk', q, k) + bias
+      if nonbatched_bias is not None:
+        logits += jnp.expand_dims(nonbatched_bias, axis=0)
+      weights = jax.nn.softmax(logits)
+      weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
 
     if self.global_config.zero_init:
       init = hk.initializers.Constant(0.0)
@@ -785,12 +803,17 @@ class MSARowAttentionWithPairBias(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1])
-    msa_act = mapping.inference_subbatch(
-        attn_mod,
-        self.global_config.subbatch_size,
-        batched_args=[msa_act, msa_act, bias],
-        nonbatched_args=[nonbatched_bias],
-        low_memory=not is_training)
+    # the fused attention kernel does not materialise the [N_queries, N_keys]
+    # matrix, so it needs no subbatching
+    if fused_kernels.attention_fused(self.global_config, c, msa_act):
+      msa_act = attn_mod(msa_act, msa_act, bias, nonbatched_bias)
+    else:
+      msa_act = mapping.inference_subbatch(
+          attn_mod,
+          self.global_config.subbatch_size,
+          batched_args=[msa_act, msa_act, bias],
+          nonbatched_args=[nonbatched_bias],
+          low_memory=not is_training)
 
     return msa_act
 
@@ -838,12 +861,17 @@ class MSAColumnAttention(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1])
-    msa_act = mapping.inference_subbatch(
-        attn_mod,
-        self.global_config.subbatch_size,
-        batched_args=[msa_act, msa_act, bias],
-        nonbatched_args=[],
-        low_memory=not is_training)
+    # the fused attention kernel does not materialise the [N_queries, N_keys]
+    # matrix, so it needs no subbatching
+    if fused_kernels.attention_fused(self.global_config, c, msa_act):
+      msa_act = attn_mod(msa_act, msa_act, bias)
+    else:
+      msa_act = mapping.inference_subbatch(
+          attn_mod,
+          self.global_config.subbatch_size,
+          batched_args=[msa_act, msa_act, bias],
+          nonbatched_args=[],
+          low_memory=not is_training)
 
     msa_act = jnp.swapaxes(msa_act, -2, -3)
 
@@ -958,12 +986,17 @@ class TriangleAttention(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, pair_act.shape[-1])
-    pair_act = mapping.inference_subbatch(
-        attn_mod,
-        self.global_config.subbatch_size,
-        batched_args=[pair_act, pair_act, bias],
-        nonbatched_args=[nonbatched_bias],
-        low_memory=not is_training)
+    # the fused attention kernel does not materialise the [N_queries, N_keys]
+    # matrix, so it needs no subbatching
+    if fused_kernels.attention_fused(self.global_config, c, pair_act):
+      pair_act = attn_mod(pair_act, pair_act, bias, nonbatched_bias)
+    else:
+      pair_act = mapping.inference_subbatch(
+          attn_mod,
+          self.global_config.subbatch_size,
+          batched_args=[pair_act, pair_act, bias],
+          nonbatched_args=[nonbatched_bias],
+          low_memory=not is_training)
 
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
@@ -1392,6 +1425,13 @@ class TriangleMultiplication(hk.Module):
 
     left_act = _layer_norm(axis=-1, name='left_norm_input')(left_act)
 
+    # Optional fused kernel (alphafold/model/fused_kernels.py) for the projection,
+    # gate and mask. None when the kernels are off or not applicable.
+    gated_dual_proj = fused_kernels.gated_dual_proj(gc, left_act.dtype)
+    if gated_dual_proj is not None:
+      return self._triangle_multiplication_gated_dual_proj(
+          gated_dual_proj, left_act, left_mask)
+
     # Both left and right projections are fused into projection.
     projection = common_modules.Linear(
         2*c.num_intermediate_channel, name='projection')
@@ -1408,6 +1448,65 @@ class TriangleMultiplication(hk.Module):
     left_proj_act = proj_act[:, :, :c.num_intermediate_channel]
     right_proj_act = proj_act[:, :, c.num_intermediate_channel:]
     act = jnp.einsum(c.equation, left_proj_act, right_proj_act)
+
+    act = _layer_norm(axis=-1, name='center_norm')(act)
+
+    output_channel = int(left_act.shape[-1])
+
+    act = common_modules.Linear(
+        output_channel,
+        initializer=utils.final_init(gc),
+        name='output_projection')(act)
+
+    gate_values = common_modules.Linear(
+        output_channel,
+        bias_init=1.,
+        initializer=utils.final_init(gc),
+        name='gating_linear')(left_act)
+    act *= jax.nn.sigmoid(gate_values)
+
+    return act
+
+  @hk.transparent
+  def _triangle_multiplication_gated_dual_proj(
+      self, gated_dual_proj, left_act, left_mask):
+    """_fused_triangle_multiplication with projection, gate and mask in one kernel.
+
+    Same parameters as the stock path (`projection` and `gate`, each `weights` and
+    `bias`). The kernel writes the left and right halves as two contiguous
+    channel-major arrays, so the einsum runs over [c, i, k] without transposes.
+    """
+    c = self.config
+    gc = self.global_config
+    ci = c.num_intermediate_channel
+    cz = left_act.shape[-1]
+    n0, n1 = left_act.shape[0], left_act.shape[1]
+
+    def linear_params(name, bias_init):
+      with hk.experimental.name_scope(name):
+        weights = hk.get_parameter(
+            'weights', (cz, 2 * ci), left_act.dtype,
+            init=hk.initializers.TruncatedNormal())
+        bias = hk.get_parameter(
+            'bias', (2 * ci,), left_act.dtype,
+            init=hk.initializers.Constant(bias_init))
+      return weights, bias
+
+    proj_w, proj_b = linear_params('projection', 0.0)
+    gate_w, gate_b = linear_params('gate', 1.0)
+    left_proj_act, right_proj_act = gated_dual_proj(
+        left_act.reshape(-1, cz), proj_w, proj_b, gate_w, gate_b,
+        left_mask.reshape(-1).astype(left_act.dtype),
+        split=True, channel_major=True)
+    left_proj_act = left_proj_act.reshape(ci, n0, n1)
+    right_proj_act = right_proj_act.reshape(ci, n0, n1)
+    # 'ikc,jkc->ijc' becomes 'cik,cjk->cij' (channel first), then back to [i, j, c].
+    lhs, rhs = c.equation.split('->')[0].split(',')
+    channel_first = lambda term: term[-1] + term[:-1]
+    act = jnp.einsum(
+        f'{channel_first(lhs)},{channel_first(rhs)}->cij',
+        left_proj_act, right_proj_act)
+    act = jnp.transpose(act, (1, 2, 0))
 
     act = _layer_norm(axis=-1, name='center_norm')(act)
 
@@ -1789,6 +1888,7 @@ class EmbeddingsAndEvoformer(hk.Module):
 
     c = self.config
     gc = self.global_config
+    common_modules.set_kernel_context(gc)
 
     if safe_key is None:
       safe_key = prng.SafeKey(hk.next_rng_key())

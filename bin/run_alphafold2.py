@@ -40,8 +40,17 @@ from alphafold.model import config
 from alphafold.model import data
 from alphafold.model import model
 from alphafold.relax import relax
+import jax
 import jax.numpy as jnp
 import numpy as np
+
+# The same random numbers for a given --random_seed in every jax version. jax 0.5
+# changed its default random number scheme (jax_threefry_partitionable = True); without
+# this line a seed would give other predictions in a newer jax than in jax 0.4.
+try:
+    jax.config.update("jax_threefry_partitionable", False)
+except Exception as e:  # a jax version without this option
+    logging.warning("Could not set jax_threefry_partitionable=False: %s", e)
 
 # Internal import (7716).
 
@@ -322,6 +331,17 @@ flags.DEFINE_list(
 flags.DEFINE_boolean(
     "templates", True, "Enable template search in monomer and multimer pipeline"
 )
+flags.DEFINE_enum(
+    "fast_kernels",
+    "off",
+    ["off", "auto", "on"],
+    "Experimental. Use ColabFold's fused GPU kernels (colabfold-kernels package) for "
+    "attention, LayerNorm and triangle multiplication in AlphaFold-Multimer. "
+    "off: the standard code. on: use the kernels, stop with an error if they cannot "
+    "run here. auto: use them if they can run here, otherwise the standard code. "
+    "They need jax >= 0.5.3, the colabfold-kernels package and an NVIDIA GPU with "
+    "compute capability >= 8.0 (e.g. A100). Predictions are not bit-identical to off.",
+)
 
 FLAGS = flags.FLAGS
 
@@ -340,6 +360,98 @@ def _check_flag(flag_name: str, other_flag_name: str, should_be_set: bool):
             f"{flag_name} must {verb} set when running with "
             f'"--{other_flag_name}={FLAGS[other_flag_name].value}".'
         )
+
+
+FAST_KERNELS_MIN_COMPUTE_CAPABILITY = 80  # NVIDIA compute capability 8.0
+
+
+def _fast_kernels_problem():
+    """Checks whether the fused kernels (--fast_kernels) can run here.
+
+    Returns (problem, compute_capability): problem is None if they can run, otherwise
+    a text that says what is missing. The last check compiles and runs one small
+    kernel, so a broken setup shows up here and not in the middle of a prediction.
+    """
+    import importlib.util
+
+    import jax
+
+    if importlib.util.find_spec("colabfold_kernels") is None:
+        return "the colabfold-kernels package is not installed", None
+    try:
+        from jax.experimental.pallas import triton  # noqa: F401
+    except ImportError:
+        return (
+            f"jax {jax.__version__} has no Pallas/Triton backend (jax >= 0.5.3 is needed)",
+            None,
+        )
+    try:
+        devices = jax.devices("gpu")
+    except RuntimeError:
+        devices = []
+    if not devices:
+        return "JAX sees no GPU", None
+    capability = getattr(devices[0], "compute_capability", None)
+    if capability is None:
+        return f"{devices[0].device_kind} is not an NVIDIA CUDA GPU", None
+    capability = str(capability)
+    capability = (
+        int(round(float(capability) * 10)) if "." in capability else int(capability)
+    )
+    if capability < FAST_KERNELS_MIN_COMPUTE_CAPABILITY:
+        return (
+            f"{devices[0].device_kind} has compute capability {capability / 10:.1f}, "
+            f"the kernels need {FAST_KERNELS_MIN_COMPUTE_CAPABILITY / 10:.1f} or newer",
+            capability,
+        )
+    try:
+        from alphafold.model import fused_kernels
+
+        kernel = fused_kernels.layer_norm({"use_pallas": True}, jnp.bfloat16)
+        if kernel is None:
+            raise RuntimeError("colabfold-kernels offered no bf16 LayerNorm kernel")
+        kernel(
+            jnp.ones((64, 128), jnp.bfloat16),
+            jnp.ones((128,), jnp.float32),
+            jnp.zeros((128,), jnp.float32),
+            eps=1e-5,
+        ).block_until_ready()
+    except Exception as e:  # anything that fails here would also fail in the model
+        return f"a test kernel failed on {devices[0].device_kind}: {e}", capability
+    return None, capability
+
+
+def _resolve_fast_kernels(run_multimer_system: bool):
+    """Returns the GPU's compute capability if the fused kernels will be used, else None."""
+    mode = FLAGS.fast_kernels
+    if mode == "off":
+        logging.info("Fused kernels: off (--fast_kernels=off)")
+        return None
+    if not run_multimer_system:
+        logging.info(
+            "Fused kernels: off (monomer models run in fp32, the kernels need bf16)"
+        )
+        return None
+    problem, capability = _fast_kernels_problem()
+    if problem is None:
+        import importlib.metadata
+
+        try:
+            version = importlib.metadata.version("colabfold-kernels")
+        except importlib.metadata.PackageNotFoundError:
+            version = "unknown version"
+        logging.info(
+            "Fused kernels: ON (--fast_kernels=%s, colabfold-kernels %s, GPU compute "
+            "capability %.1f)",
+            mode,
+            version,
+            capability / 10,
+        )
+        return capability
+    if mode == "on":
+        raise ValueError(f"--fast_kernels=on, but {problem}.")
+    logging.warning("Fused kernels: off (--fast_kernels=auto, but %s)", problem)
+    return None
 
 
 def _jnp_to_np(output: Dict[str, Any]) -> Dict[str, Any]:
@@ -606,10 +718,17 @@ def get_models(run_multimer_system, num_ensemble, num_predictions_per_model):
         raise ValueError(
             f"No models to run: {FLAGS.models_to_use} is not in {config.MODEL_PRESETS[FLAGS.model_preset]}"
         )
+    # experimental fused GPU kernels (--fast_kernels); None = standard code
+    fast_kernels_capability = _resolve_fast_kernels(run_multimer_system)
     for model_name in model_names:
         model_config = config.model_config(model_name)
         if run_multimer_system:
             model_config.model.num_ensemble_eval = num_ensemble
+            if fast_kernels_capability is not None:
+                model_config.model.global_config.use_pallas = True
+                model_config.model.global_config.compute_capability = (
+                    fast_kernels_capability
+                )
             if FLAGS.cross_chain_templates:
                 logging.info("Turning cross-chain templates ON (use at your own risk)")
                 model_config.model.embeddings_and_evoformer.cross_chain_templates = True

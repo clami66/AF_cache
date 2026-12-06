@@ -188,7 +188,7 @@ class RunModel:
       o_seq_l = None
       length_slice = np.s_[:]
 
-    jax.tree_map(lambda x: x.block_until_ready(), result)
+    jax.tree_util.tree_map(lambda x: x.block_until_ready(), result)
     result["distogram"]["logits"] = result["distogram"]["logits"][length_slice, length_slice]
     result.update(
         get_confidence_metrics(result, multimer_mode=self.multimer_mode, original_length=o_seq_l))

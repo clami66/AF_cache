@@ -416,6 +416,12 @@ CONFIG = ml_collections.ConfigDict({
             'use_remat': False,
             'zero_init': True,
             'eval_dropout': False,
+            # Fused Pallas kernels from colabfold-kernels (alphafold/model/fused_kernels.py).
+            # bf16 only, NVIDIA compute capability >= 8.0, jax >= 0.5.3: the caller checks
+            # before enabling (run_alphafold2.py --fast_kernels), and also sets
+            # 'compute_capability'.
+            'use_pallas': False,
+            'compute_capability': None,
         },
         'heads': {
             'distogram': {
@@ -680,6 +686,12 @@ CONFIG_MULTIMER = ml_collections.ConfigDict({
             'use_remat': False,
             'zero_init': True,
             'eval_dropout': False,
+            # Fused Pallas kernels from colabfold-kernels (alphafold/model/fused_kernels.py).
+            # bf16 only, NVIDIA compute capability >= 8.0, jax >= 0.5.3: the caller checks
+            # before enabling (run_alphafold2.py --fast_kernels), and also sets
+            # 'compute_capability'.
+            'use_pallas': False,
+            'compute_capability': None,
         },
         'heads': {
             'distogram': {

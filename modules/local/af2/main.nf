@@ -102,10 +102,12 @@ process run_af2_jobs {
     path "logs_AF2/${chunk}.log"
 
     script:
+    // experimental fused GPU kernels: off (default), auto or on
+    def fast_kernels = params.af2_fast_kernels ? "--fast_kernels=${params.af2_fast_kernels}" : ''
     """
     mkdir AF_data_multimer
     mkdir logs_AF2
-    run_alphafold2.py --flagfile ${chunk}/chunk.flags --output_dir AF_data_multimer/ \$(cat ${chunk}/other.flags)
+    run_alphafold2.py --flagfile ${chunk}/chunk.flags --output_dir AF_data_multimer/ \$(cat ${chunk}/other.flags) ${fast_kernels}
     if ${params.pack_outputs}; then
         pack_predictions.py AF_data_multimer/ AF_data_multimer/${chunk}.zip
     fi
