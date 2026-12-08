@@ -1,0 +1,5 @@
+stereo_chemical_props.txt is from OpenStructure (https://openstructure.org), file
+modules/mol/alg/src/stereo_chemical_props.txt at commit
+7102c63615b64735c4941278d92b554ec94415f8, distributed under the GNU Lesser General
+Public License v3.0. It is the same file the AlphaFold Dockerfile downloads; it is
+included here unchanged because the original URL no longer allows automated downloads.

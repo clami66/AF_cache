@@ -7,7 +7,6 @@ outputs
 database
 mmseqs
 alphafold_data
-stereo_chemical_props.txt
 condaenv.*.requirements.txt
 conda
 .nf-test*
