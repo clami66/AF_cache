@@ -21,7 +21,10 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from absl import logging
 from Bio import PDB
-from Bio.Data import SCOPData
+try:
+  from Bio.Data.SCOPData import protein_letters_3to1
+except ImportError:  # SCOPData is deprecated and removed in newer Biopython
+  from Bio.Data.PDBData import protein_letters_3to1_extended as protein_letters_3to1
 
 # Type aliases:
 ChainId = str
@@ -258,7 +261,7 @@ def parse(*,
       author_chain = mmcif_to_author_chain_id[chain_id]
       seq = []
       for monomer in seq_info:
-        code = SCOPData.protein_letters_3to1.get(monomer.id, 'X')
+        code = protein_letters_3to1.get(monomer.id, 'X')
         seq.append(code if len(code) == 1 else 'X')
       seq = ''.join(seq)
       author_chain_to_sequence[author_chain] = seq
