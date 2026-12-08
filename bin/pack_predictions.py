@@ -34,8 +34,11 @@ def pack(pred_dir: Path, archive: Path, compresslevel: int) -> list:
         sys.exit(f"No prediction directories found in {pred_dir}")
 
     partial = archive.with_name(archive.name + ".partial")
-    with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED,
-                         compresslevel=compresslevel) as zf:
+    if compresslevel > 0:
+        zf_args = dict(compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel)
+    else:
+        zf_args = dict(compression=zipfile.ZIP_STORED)
+    with zipfile.ZipFile(partial, "w", **zf_args) as zf:
         for pair_dir in pair_dirs:
             for root, dirs, files in os.walk(pair_dir):
                 dirs.sort()
@@ -65,9 +68,10 @@ def main():
     parser.add_argument("pred_dir", type=Path,
                         help="Directory whose subdirectories are per-pair AF outputs")
     parser.add_argument("archive", type=Path, help="Zip file to write")
-    # Level 1 compresses the large result pickles nearly as well as the
-    # default and is several times faster, which matters on a GPU node.
-    parser.add_argument("--compresslevel", type=int, default=1)
+    # Default 0 = store without compression. The large AF2 result pickles shrink
+    # only ~9 % with deflate, and compressing them on the GPU node took up to
+    # 70 min per job (23.5 GPU-h on a 5050-pair run). 1-9 = deflate level.
+    parser.add_argument("--compresslevel", type=int, default=0)
     parser.add_argument("--keep", action="store_true",
                         help="Keep the pair directories after packing")
     args = parser.parse_args()
