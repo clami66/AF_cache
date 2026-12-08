@@ -104,10 +104,12 @@ process run_af2_jobs {
     script:
     // experimental fused GPU kernels: off (default), auto or on
     def fast_kernels = params.af2_fast_kernels ? "--fast_kernels=${params.af2_fast_kernels}" : ''
+    def jax_cache = params.af2_jax_compile_cache_dir ? "--jax_compile_cache_dir=${params.af2_jax_compile_cache_dir}" : ''
+    def matmul = params.af2_matmul_precision ? "--matmul_precision=${params.af2_matmul_precision}" : ''
     """
     mkdir AF_data_multimer
     mkdir logs_AF2
-    run_alphafold2.py --flagfile ${chunk}/chunk.flags --output_dir AF_data_multimer/ \$(cat ${chunk}/other.flags) ${fast_kernels}
+    run_alphafold2.py --flagfile ${chunk}/chunk.flags --output_dir AF_data_multimer/ ${jax_cache} ${matmul} \$(cat ${chunk}/other.flags) ${fast_kernels}
     if ${params.pack_outputs}; then
         pack_predictions.py AF_data_multimer/ AF_data_multimer/${chunk}.zip
     fi
