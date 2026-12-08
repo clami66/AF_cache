@@ -5,6 +5,10 @@ process setup_mmseqs2_dbs {
     script:
     def gpu_var = params.mmseqs_n_gpu > 0 ? 'GPU=1' : 'GPU=0'
     def template_var = params.skip_templates ? 'SKIP_TEMPLATES=1' : ''
+    if (params.test) {
+        // test mode uses the precomputed alignments in test_data/; no databases needed
+        return "touch .databases_ready"
+    }
     """
     if [[ ! -e "${params.mmseqs_db}" ]]; then
         mkdir -p "${params.mmseqs_db}"

@@ -1,34 +1,31 @@
+# AF_cache 2.0 environment for the AF2 steps (MSA conversion, features, predictions,
+# ipSAE). Used by `-profile conda` and as the recipe of the AF2 container (Dockerfile).
+# Versions are the ones benchmarked on A100, H200 and RTX A6000 (December 2026).
+# CUDA comes with the jax[cuda12] wheels; only an NVIDIA driver is needed on the host.
 name: AF_cache
 channels:
   - conda-forge
-  - nvidia
   - bioconda
 dependencies:
-  - python>=3.7,<3.11
-  - aria2
-  - mmseqs2>=16
-  - openmm=7.5.0
-  - pdbfixer=1.7
-  - cudnn=8.9.7.29
-  - kalign3=3.2.2
-  - hhsuite=3.3.0
-  - hmmer=3.3.2
-  - cuda-nvcc
+  - python=3.12
   - pip
+  - aria2
+  - wget
+  - hmmer=3.4
+  - hhsuite=3.3.0
+  - kalign2=2.04
+  - mmseqs2   # CPU build; the container adds the GPU build of MMseqs2
+  - openmm=8.6.1   # only for relax, but run_alphafold2.py imports it
+  - pdbfixer=1.12
   - pip:
-    - absl-py==1.0.0
-    - biopython==1.79
-    - chex==0.0.7
-    - dm-haiku==0.0.12
-    - dm-tree==0.1.8
-    - docker==5.0.0
-    - immutabledict==2.0.0
-    - jax[cuda12]==0.4.26
-    - ml-collections==0.1.0
-    - numpy==1.24
-    - pandas==2.0.3
-    - scipy==1.11
-    - tensorflow-cpu
-    - flax==0.8.4
-    - pytest<8.5.0
-    - setuptools<72.0.0
+    - jax[cuda12]==0.12.1
+    - colabfold-kernels==0.11.1   # fused AF2 kernels (--af2_fast_kernels)
+    - numpy==2.2.6
+    - scipy==1.18.1
+    - dm-haiku==0.0.17
+    - dm-tree==0.1.10
+    - ml-collections==1.1.0
+    - biopython==1.81
+    - pandas==3.1.2
+    - absl-py==2.5.1
+    - tensorflow-cpu==2.22.0

@@ -12,7 +12,8 @@ workflow {
 
     // align
     db_ready = setup_mmseqs2_dbs()
-    alignments_path = mmseqs_align(merged_fasta, params.mmseqs_db, db_ready)
+    mmseqs_db = params.test ? "${projectDir}/test_data" : params.mmseqs_db   // test mode: no databases
+    alignments_path = mmseqs_align(merged_fasta, mmseqs_db, db_ready)
 
     if (params.af3) {
         AF3(alignments_path, fasta_dir, pair_list)

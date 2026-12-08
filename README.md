@@ -4,27 +4,44 @@
 
 ## Setup
 
-1. [Install nextflow](https://www.nextflow.io/docs/latest/install.html)
+AF_cache is a [Nextflow](https://www.nextflow.io) pipeline. All tools and Python packages come in
+containers, so a working installation needs only:
+
+* Nextflow (>= 24.10.4) and Java 17 or later ([install instructions](https://www.nextflow.io/docs/latest/install.html))
+* Docker or Apptainer/Singularity (conda also works, see [below](#other-configuration-options))
+* an NVIDIA GPU with a CUDA 12 driver for the AlphaFold and MMseqs2 jobs
+
+1. Install Nextflow:
 
     ```bash
     curl -s https://get.nextflow.io | bash
     mv nextflow ~/bin/
     ```
 
-2. Clone this repository:
-   ```bash
-   git clone https://github.com/clami66/AF_cache.git
-   ```
+2. Check the installation with the test profile. It runs AF2 on three test pairs with precomputed
+   alignments, so no sequence databases are needed; the AF2 parameters (~4 GB) are downloaded on first use.
+   Run it on a machine with a GPU, or set your SLURM account (see below):
 
-3. Run the pipeline for the first time. This will automatically download and setup all the necessary DBs, tools and AF2 parameters (could take a few hours to set up).
-    ```
-    cd AF_cache/
-    nextflow AF_cache.nf --fasta test_data/inputs/fasta/
+    ```bash
+    nextflow run clami66/AF_cache -r v2.0.0 -profile test,apptainer   # or test,docker
     ```
 
-* **The pipeline uses Docker containers to automatically install dependencies. Alternatively, apptainer or conda can also be used. [See below](https://github.com/clami66/AF_cache/tree/main?tab=readme-ov-file#other-configuration-options) to configure this behavior.**
+3. Run on your own sequences:
 
-* **The pipeline automatically installs ColabFold MSA DBs, AlphaFold2 PDB template DBs and AlphaFold2 parameters. If these are already present on the system, this step can be skipped. [See below](https://github.com/clami66/AF_cache/tree/main?tab=readme-ov-file#other-configuration-options) to configure this behavior.**
+    ```bash
+    nextflow run clami66/AF_cache -r v2.0.0 -profile apptainer --fasta my_sequences/ --slurm_account my-project
+    ```
+
+   On the first full run the pipeline downloads and indexes the ColabFold MMseqs2 databases
+   (about 1.5 TB, several hours) into `--mmseqs_db`, and the AF2 parameters into `--af2_data_dir`.
+   Point these to existing copies to skip the download. AlphaFold3 parameters cannot be downloaded
+   automatically: request them from Google DeepMind and set `--af3_model_dir`.
+
+`-r v2.0.0` pins the release, so a run can be reproduced exactly. To change the code, clone the
+repository instead and run `nextflow run AF_cache.nf ...` from it.
+
+Settings can be given on the command line (`--slurm_account my-project`) or collected in a config
+file passed with `-c my_cluster.config`. Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ### Pipeline inputs
 
@@ -169,23 +186,30 @@ Each job is padded to its longest target, so narrower bins waste less compute on
 </details>
 
 <details>
-<summary>Experimental: fused GPU kernels for AlphaFold2-Multimer</summary>
+<summary>Fused GPU kernels and other AF2 speed settings</summary>
 
-The AlphaFold2-Multimer predictions can use the fused GPU kernels of the [colabfold-kernels](https://github.com/mirditalab/colabfold-kernels) package (ColabFold, MIT license) for attention, LayerNorm and triangle multiplication. The hooks in `alphafold/model/fused_kernels.py` come from KosinskiLab's AlphaFold fork (Apache 2.0). They are off by default, and with the kernels off the model code is the same as before.
+The AlphaFold2-Multimer predictions can use the fused GPU kernels of the [colabfold-kernels](https://github.com/mirditalab/colabfold-kernels) package (ColabFold, MIT license) for attention, LayerNorm and triangle multiplication. The hooks in `alphafold/model/fused_kernels.py` come from KosinskiLab's AlphaFold fork (Apache 2.0). They are on by default (`auto`) since version 2.0 and make the AF2 predictions 2.2-3.7x faster (A100, H200 and RTX A6000, 540-1240 residues), with the same ipTM within noise. With the kernels off the model code is the same as before.
 
 ```
-af2_fast_kernels = 'off'           // 'off', 'auto' (use them if they can run) or 'on' (stop if they cannot run)
+af2_fast_kernels = 'auto'          // 'off', 'auto' (use them if they can run) or 'on' (stop if they cannot run)
 af2_inference_container = null     // image for the AF2 prediction jobs only; null: the default AF2 image
 ```
 
 Requirements:
-* jax >= 0.5.3 and the `colabfold-kernels` package. **The default AF_cache image has jax 0.4.26 and cannot run the kernels**: point `af2_inference_container` to an image that has both (and the usual AlphaFold2 dependencies).
+* jax >= 0.5.3 and the `colabfold-kernels` package. The default image and `environments/af2.yaml` (JAX 0.12.1) have both; images from before 2.0 do not.
 * an NVIDIA GPU with compute capability 8.0 or newer (e.g. A100).
 * multimer models only (the kernels run in bfloat16; monomer models run in float32 and keep the standard code).
 
 Each job logs one line that starts with `Fused kernels:` and says whether they are used and, if not, why. Predictions with the kernels are not bit-identical to the standard code.
 
 The hooks can be checked without a GPU with `python -m alphafold.model.fused_kernels_test`.
+
+Two more settings can save time:
+
+```
+af2_jax_compile_cache_dir = ""     // a (shared) directory for JAX's compile cache; jobs with the same pad size reuse compiled models (saves 50-130 s per job)
+af2_matmul_precision = "default"   // leave as is: TF32 and float32 were 5-25% slower for AF2
+```
 
 </details>
 
@@ -247,6 +271,8 @@ mmseqs_bin = "/path/to/bin/mmseqs"
 <summary>Job scheduling and resource management</summary>
 
 Depending whether the pipeline runs on an HPC sytem or locally, some parameters can be varied to send jobs to different schedulers or to run them on local CPU/GPU resourcers.
+
+On a SLURM system, set `slurm_account` (`--slurm_account my-project`) and, optionally, `af_node_type`; that is enough for the default setup. To change resources further, edit `nextflow.config`.
 
 For example: on a SLURM-based system, one could send the alignment job to a node with 8 GPUs and all AF inference jobs to single-GPU nodes. Other lighter tasks (e.g. parsing features, copying files) can be sent to CPU-only nodes, or run locally (on the front node). That would be accomplished with the following settings in `nextflow.config`:
 

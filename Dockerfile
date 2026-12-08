@@ -1,89 +1,50 @@
-# Copyright 2021 DeepMind Technologies Limited
+# AF_cache 2.0 image for the AF2 steps of the pipeline.
+# The Python/conda stack is environments/af2.yaml (the same file `-profile conda` uses).
+# CUDA libraries come with the jax[cuda12] wheels, so the base image needs no CUDA;
+# the host needs an NVIDIA driver (CUDA 12 compatible).
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+# Build:  docker build -t af_cache:2.0 .
+# Builds for linux/amd64 and linux/arm64 (e.g. Grace-Hopper).
 #
-#      http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Parts derived from the AlphaFold Dockerfile, Copyright 2021 DeepMind Technologies
+# Limited, Apache License 2.0.
 
-ARG CUDA=12.2.2
-FROM nvidia/cuda:${CUDA}-cudnn8-runtime-ubuntu20.04
-# FROM directive resets ARGS, so we specify again (the value is retained if
-# previously set).
-ARG CUDA
+FROM ubuntu:24.04
 
-# Use bash to support string substitution.
+ARG MMSEQS_VERSION=20-ae60e
+ARG DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update --quiet \
-    && apt-get install --no-install-recommends --yes --quiet \
-       build-essential \
-        cmake \
-        cuda-command-line-tools-$(cut -f1,2 -d- <<< ${CUDA//./-}) \
-        git \
-        hmmer \
-        kalign \
-        tzdata \
-        wget \
-        aria2 \
-        rsync \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get autoremove --yes \
-    && apt-get clean
+    && apt-get install --no-install-recommends --yes --quiet ca-certificates wget bzip2 tzdata \
+    && rm -rf /var/lib/apt/lists/*
 
-# Compile HHsuite from source.
-RUN git clone --branch v3.3.0 --single-branch https://github.com/soedinglab/hh-suite.git /tmp/hh-suite \
-    && mkdir /tmp/hh-suite/build \
-    && pushd /tmp/hh-suite/build \
-    && cmake -DCMAKE_INSTALL_PREFIX=/opt/hhsuite .. \
-    && make --jobs 4 && make install \
-    && ln -s /opt/hhsuite/bin/* /usr/bin \
-    && popd \
-    && rm -rf /tmp/hh-suite
+# Conda (Miniforge, conda-forge only) and the AF2 environment.
+ENV CONDA_DIR=/opt/conda
+RUN wget -q -O /tmp/miniforge.sh \
+        "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-$(uname -m).sh" \
+    && bash /tmp/miniforge.sh -b -p ${CONDA_DIR} \
+    && rm /tmp/miniforge.sh
+COPY environments/af2.yaml /tmp/af2.yaml
+RUN ${CONDA_DIR}/bin/conda env update --quiet --name base --file /tmp/af2.yaml \
+    && ${CONDA_DIR}/bin/conda clean --all --force-pkgs-dirs --yes \
+    && ${CONDA_DIR}/bin/pip cache purge || true
+ENV PATH="${CONDA_DIR}/bin:${PATH}"
 
-# Install conda package manager.
-RUN wget -q -P /tmp \
-  https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-    && bash /tmp/Miniconda3-latest-Linux-x86_64.sh -b -p /opt/conda \
-    && rm /tmp/Miniconda3-latest-Linux-x86_64.sh
+# GPU build of MMseqs2 (static binary). Put first on PATH, ahead of the CPU build from conda.
+RUN arch=$([ "$(uname -m)" = aarch64 ] && echo "-arm64" || echo "") \
+    && wget -q "https://github.com/soedinglab/MMseqs2/releases/download/${MMSEQS_VERSION}/mmseqs-linux-gpu${arch}.tar.gz" \
+    && tar xzf mmseqs-linux-gpu*.tar.gz -C /opt \
+    && rm mmseqs-linux-gpu*.tar.gz
+ENV PATH="/opt/mmseqs/bin:${PATH}"
 
-# Install Conda packages.
-ENV PATH="/opt/conda/bin:$PATH"
-ENV LD_LIBRARY_PATH="/opt/conda/lib:$LD_LIBRARY_PATH"
-ENV CONDA_PLUGINS_AUTO_ACCEPT_TOS=true
-RUN echo $PATH \
-    && conda install --quiet --yes conda==24.11.1 pip python=3.9.18 \
-    && conda install --quiet --yes --channel nvidia cuda=${CUDA_VERSION} \
-    && conda install --quiet --yes --channel conda-forge openmm=8.0.0 pdbfixer \
-    && conda install --quiet --yes --channel bioconda nextflow==24.10.4 \
-    && conda clean --all --force-pkgs-dirs --yes
+# Pipeline code. Nextflow also puts the run's own bin/ and project dir first on
+# PATH/PYTHONPATH; this copy makes the image usable on its own.
+COPY . /app/af_cache
+RUN wget -q -P /app/af_cache/alphafold/common/ \
+        https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt
+ENV AF_CACHE="/app/af_cache" \
+    PYTHONPATH="/app/af_cache" \
+    PATH="/app/af_cache/bin:${PATH}"
 
-COPY . /app/alphafold
-RUN wget -q -P /app/alphafold/alphafold/common/ \
-  https://git.scicore.unibas.ch/schwede/openstructure/-/raw/7102c63615b64735c4941278d92b554ec94415f8/modules/mol/alg/src/stereo_chemical_props.txt
-
-RUN wget -q https://mmseqs.com/latest/mmseqs-linux-gpu.tar.gz \
-    && tar xvfz mmseqs-linux-gpu.tar.gz -C /app/alphafold/ \
-    && rm mmseqs-linux-gpu.tar.gz
-
-ENV PATH="/app/alphafold/mmseqs/bin/:$PATH"
-
-# Install pip packages.
-RUN pip3 install --upgrade pip --no-cache-dir \
-    && pip3 install -r /app/alphafold/docker/requirements.txt --no-cache-dir
-
-# Add SETUID bit to the ldconfig binary so that non-root users can run it.
-RUN chmod u+s /sbin/ldconfig.real
-
-# Currently needed to avoid undefined_symbol error.
-RUN ln -sf /usr/lib/x86_64-linux-gnu/libffi.so.7 /opt/conda/lib/libffi.so.7
-
-ENV AF_CACHE="/app/alphafold"
 CMD ["/bin/bash"]
